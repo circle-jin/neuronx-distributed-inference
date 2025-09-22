@@ -235,6 +235,10 @@ class NeuronConfig:
         self.token_tree_config = kwargs.pop("token_tree_config", None)
         self.enable_token_tree = self.token_tree_config is not None
 
+        # Profiling
+        self.profiling_enabled = kwargs.pop("profiling_enabled", False)
+        self.profiling_include_metadata = kwargs.pop("profiling_include_metadata", False)
+
         # Medusa decoding
         self.is_medusa = kwargs.pop("is_medusa", False)
         self.medusa_speculation_length = kwargs.pop("medusa_speculation_length", 0)

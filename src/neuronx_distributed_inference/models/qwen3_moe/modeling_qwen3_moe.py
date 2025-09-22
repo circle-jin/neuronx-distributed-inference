@@ -41,6 +41,7 @@ from neuronx_distributed_inference.models.config import InferenceConfig, MoENeur
 from neuronx_distributed_inference.modules.attention.attention_base import NeuronAttentionBase
 from neuronx_distributed_inference.modules.attention.utils import RotaryEmbedding
 from neuronx_distributed_inference.modules.moe import initialize_moe_module
+from neuronx_distributed_inference.utils.profiling import time_module
 
 _flash_fwd_call = nki_jit()(attention_isa_kernel)
 
@@ -259,7 +260,10 @@ class NeuronQwen3MoeDecoderLayer(nn.Module):
 
         residual = hidden_states
 
-        hidden_states = self.input_layernorm(hidden_states)
+        # Profile input layernorm
+        layer_idx = kwargs.get('idx', None)
+        with time_module("input_layernorm", layer_idx=layer_idx):
+            hidden_states = self.input_layernorm(hidden_states)
 
         # Self Attention
         hidden_states, present_key_value, cos_cache, sin_cache = self.self_attn(
@@ -273,8 +277,16 @@ class NeuronQwen3MoeDecoderLayer(nn.Module):
 
         # MoE
         residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)[0]
+
+        # Profile post-attention norm
+        layer_idx = kwargs.get('idx', None)
+        with time_module("post_attention_norm", layer_idx=layer_idx):
+            hidden_states = self.post_attention_layernorm(hidden_states)
+        
+        # Profile MoE execution
+        layer_idx = kwargs.get('idx', None)
+        with time_module("moe_mlp", layer_idx=layer_idx):
+            hidden_states = self.mlp(hidden_states)[0]
         hidden_states = residual + hidden_states
 
         outputs = (hidden_states, present_key_value, cos_cache, sin_cache, None)

@@ -50,6 +50,16 @@ from neuronx_distributed_inference.modules.flashdecode.utils import (
     mask_util,
     turn_2d_mask_to_4d,
 )
+from neuronx_distributed_inference.utils.profiling import (
+    time_module,
+    is_profiling_enabled,
+    get_profiling_data,
+    initialize_profiling_from_config,
+)
+from neuronx_distributed_inference.models.profiling_output import (
+    ProfilingCausalLMOutputWithPast,
+    create_profiling_output,
+)
 from neuronx_distributed_inference.modules.generation.sampling import (
     Sampler,
     mask_padded_logits,
@@ -123,6 +133,9 @@ class NeuronBaseModel(nn.Module):
 
         if optimize_inference:
             self.init_inference_optimization(config)
+
+        # Initialize profiling from config
+        initialize_profiling_from_config(config)
 
         lora_config = self.neuron_config.lora_config
         if lora_config is not None:
@@ -833,30 +846,32 @@ class NeuronBaseModel(nn.Module):
                 )
                 active_mask_2d = active_mask_tmp
 
-        hidden_states, updated_kv_cache = self.get_model_output(
-            input_ids=input_ids,
-            seq_ids=seq_ids,
-            attention_mask=attn_mask,
-            position_ids=position_ids,
-            active_mask=active_mask,
-            inputs_embeds=inputs_embeds,
-            adapter_ids=adapter_ids,
-            prev_hidden=prev_hidden,
-            tile_q_indices=tile_q_indices,
-            tile_block_tables=tile_block_tables,
-            tile_masks=tile_masks,
-            num_queries=num_queries,
-            is_for_context_encoding=is_for_context_encoding,
-            scatter_index=slot_mapping if self.is_block_kv_layout else scatter_index,
-            kvcache_buffer=kv_cache,
-            is_for_speculation=is_for_speculation,
-            active_block_table=active_block_table,
-            kv_active_mask=active_mask_2d,
-            update_cache=True,
-            vision_embeddings=vision_embeddings,
-            vision_mask=vision_mask,
-            local_attn_mask=local_attn_mask,
-        )
+        # Profile the main model computation
+        with time_module("neuron_base_model_forward", metadata={"is_for_context_encoding": is_for_context_encoding, "is_for_speculation": is_for_speculation}):
+            hidden_states, updated_kv_cache = self.get_model_output(
+                input_ids=input_ids,
+                seq_ids=seq_ids,
+                attention_mask=attn_mask,
+                position_ids=position_ids,
+                active_mask=active_mask,
+                inputs_embeds=inputs_embeds,
+                adapter_ids=adapter_ids,
+                prev_hidden=prev_hidden,
+                tile_q_indices=tile_q_indices,
+                tile_block_tables=tile_block_tables,
+                tile_masks=tile_masks,
+                num_queries=num_queries,
+                is_for_context_encoding=is_for_context_encoding,
+                scatter_index=slot_mapping if self.is_block_kv_layout else scatter_index,
+                kvcache_buffer=kv_cache,
+                is_for_speculation=is_for_speculation,
+                active_block_table=active_block_table,
+                kv_active_mask=active_mask_2d,
+                update_cache=True,
+                vision_embeddings=vision_embeddings,
+                vision_mask=vision_mask,
+                local_attn_mask=local_attn_mask,
+            )
 
         batch_size = input_ids.shape[0]
         if not self.sliced_hidden:
@@ -1004,11 +1019,12 @@ class NeuronBaseModel(nn.Module):
             past_key_values_length = past_key_values[0][1].shape[2]
 
         if inputs_embeds is None:
-            inputs_embeds = (
-                self.embed_tokens(input_ids)
-                if not is_lora_module(self.embed_tokens)
-                else self.embed_tokens(input_ids, adapter_ids=adapter_ids)
-            )
+            with time_module("embedding", metadata={"is_for_context_encoding": is_for_context_encoding}):
+                inputs_embeds = (
+                    self.embed_tokens(input_ids)
+                    if not is_lora_module(self.embed_tokens)
+                    else self.embed_tokens(input_ids, adapter_ids=adapter_ids)
+                )
 
         if (vision_embeddings is not None) and (vision_mask is not None):
 
@@ -1099,27 +1115,30 @@ class NeuronBaseModel(nn.Module):
                 hidden_states = ModuleMarkerStartWrapper()(hidden_states)
             past_key_value = past_key_values[idx] if past_key_values is not None else None
 
-            layer_outputs = decoder_layer(
-                hidden_states,
-                seq_ids=seq_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_value=past_key_value,
-                active_mask=active_mask,
-                adapter_ids=adapter_ids,
-                cos_cache=cos_cache,
-                sin_cache=sin_cache,
-                rotary_position_ids=rotary_position_ids,
-                kv_mgr=self.kv_mgr,
-                get_kv_per_layer=get_kv_per_layer,
-                update_kv_per_layer=update_kv_per_layer,
-                idx=idx,
-                is_for_context_encoding=is_for_context_encoding,
-                seq_len=cache_size,
-                residual=residual,
-                local_mask=local_attn_mask,
-                **kwargs,
-            )
+            # Profile decoder layer execution
+            with time_module(f"decoder_layer_{idx}", layer_idx=idx, 
+                           metadata={"is_for_context_encoding": is_for_context_encoding}):
+                layer_outputs = decoder_layer(
+                    hidden_states,
+                    seq_ids=seq_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_value=past_key_value,
+                    active_mask=active_mask,
+                    adapter_ids=adapter_ids,
+                    cos_cache=cos_cache,
+                    sin_cache=sin_cache,
+                    rotary_position_ids=rotary_position_ids,
+                    kv_mgr=self.kv_mgr,
+                    get_kv_per_layer=get_kv_per_layer,
+                    update_kv_per_layer=update_kv_per_layer,
+                    idx=idx,
+                    is_for_context_encoding=is_for_context_encoding,
+                    seq_len=cache_size,
+                    residual=residual,
+                    local_mask=local_attn_mask,
+                    **kwargs,
+                )
 
             hidden_states = layer_outputs[0]
             kv = layer_outputs[1]
@@ -1154,7 +1173,8 @@ class NeuronBaseModel(nn.Module):
             hidden_states = residual + hidden_states
 
         if not self.neuron_config.is_eagle_draft:
-            hidden_states = self.norm(hidden_states)
+            with time_module("final_norm", metadata={"is_for_context_encoding": is_for_context_encoding}):
+                hidden_states = self.norm(hidden_states)
 
         self.full_hidden_states = None
         if self.neuron_config.enable_eagle_speculation:
@@ -3047,6 +3067,12 @@ class NeuronBaseForCausalLM(NeuronApplicationBase):
                 (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
         """
 
+        # Start profiling the entire forward pass
+        profiling_enabled = is_profiling_enabled()
+        if profiling_enabled:
+            import time
+            start_time = time.perf_counter()
+
         input_ids, attention_mask, position_ids, seq_ids, sampling_params = self.preprocess_inputs(
             input_ids=input_ids,
             seq_ids=seq_ids,
@@ -3070,63 +3096,65 @@ class NeuronBaseForCausalLM(NeuronApplicationBase):
             full_context_lens=full_context_lens,
             computed_context_lens=computed_context_lens)
 
-        if self.async_mode:
-            if not self.neuron_config.is_block_kv_layout:
-                outputs, is_run_on_neuron = self._get_model_outputs_async(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
-                    seq_ids=seq_ids,
-                    sampling_params=sampling_params,
-                    prev_hidden=prev_hidden,
-                    adapter_ids=adapter_ids,
-                    medusa_args=medusa_args,
-                    llava_args=llava_args,
+         # Profile the model inference
+        with time_module("neuron_base_for_causal_lm_forward", metadata={"async_mode": self.async_mode, "is_block_kv_layout": self.neuron_config.is_block_kv_layout}):
+            if self.async_mode:
+                if not self.neuron_config.is_block_kv_layout:
+                    outputs, is_run_on_neuron = self._get_model_outputs_async(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        seq_ids=seq_ids,
+                        sampling_params=sampling_params,
+                        prev_hidden=prev_hidden,
+                        adapter_ids=adapter_ids,
+                        medusa_args=medusa_args,
+                        llava_args=llava_args,
+                    )
+                else:
+                    outputs, is_run_on_neuron = self._get_model_outputs_async(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        seq_ids=seq_ids,
+                        sampling_params=sampling_params,
+                        prev_hidden=prev_hidden,
+                        adapter_ids=adapter_ids,
+                        medusa_args=medusa_args,
+                        llava_args=llava_args,
+                        slot_mapping=slot_mapping,
+                        block_table=block_table,
+                        full_context_lens=full_context_lens,
+                        computed_context_lens=computed_context_lens,
+                    )
+            elif self.neuron_config.is_block_kv_layout:
+                outputs, is_run_on_neuron = self._get_model_outputs(
+                    input_ids,
+                    attention_mask,
+                    position_ids,
+                    seq_ids,
+                    sampling_params,
+                    prev_hidden,
+                    adapter_ids,
+                    medusa_args,
+                    llava_args,
+                    slot_mapping,
+                    block_table,
+                    full_context_lens,
+                    computed_context_lens,
                 )
             else:
-                outputs, is_run_on_neuron = self._get_model_outputs_async(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
-                    seq_ids=seq_ids,
-                    sampling_params=sampling_params,
-                    prev_hidden=prev_hidden,
-                    adapter_ids=adapter_ids,
-                    medusa_args=medusa_args,
-                    llava_args=llava_args,
-                    slot_mapping=slot_mapping,
-                    block_table=block_table,
-                    full_context_lens=full_context_lens,
-                    computed_context_lens=computed_context_lens,
+                outputs, is_run_on_neuron = self._get_model_outputs(
+                    input_ids,
+                    attention_mask,
+                    position_ids,
+                    seq_ids,
+                    sampling_params,
+                    prev_hidden,
+                    adapter_ids,
+                    medusa_args,
+                    llava_args,
                 )
-        elif self.neuron_config.is_block_kv_layout:
-            outputs, is_run_on_neuron = self._get_model_outputs(
-                input_ids,
-                attention_mask,
-                position_ids,
-                seq_ids,
-                sampling_params,
-                prev_hidden,
-                adapter_ids,
-                medusa_args,
-                llava_args,
-                slot_mapping,
-                block_table,
-                full_context_lens,
-                computed_context_lens,
-            )
-        else:
-            outputs, is_run_on_neuron = self._get_model_outputs(
-                input_ids,
-                attention_mask,
-                position_ids,
-                seq_ids,
-                sampling_params,
-                prev_hidden,
-                adapter_ids,
-                medusa_args,
-                llava_args,
-            )
 
         generation_model = self.get_generation_model()
         if not generation_model.is_neuron():
@@ -3152,6 +3180,24 @@ class NeuronBaseForCausalLM(NeuronApplicationBase):
                 f"{'tokens' if self.on_device_sampling else 'logits'} = %s, ",
                 logits_or_next_tokens,
             )
+
+        # Collect profiling data and create extended output if profiling is enabled
+        if profiling_enabled:
+            end_time = time.perf_counter()
+            total_time_ms = (end_time - start_time) * 1000.0
+            
+            profiling_data = get_profiling_data()
+            profiling_data.total_inference_time_ms = total_time_ms
+            
+            # Create extended output with profiling data
+            if isinstance(constructed_outputs, CausalLMOutputWithPast):
+                return create_profiling_output(constructed_outputs, profiling_data)
+            else:
+                # If it's a tuple, we need to handle it differently
+                # For now, return the original output but log profiling data
+                print(f"Total inference time: {total_time_ms:.2f} ms")
+                profiling_data.print_summary()
+                return constructed_outputs
 
         return constructed_outputs
 
@@ -3394,16 +3440,17 @@ class NeuronBaseForCausalLM(NeuronApplicationBase):
                     *medusa_args,
                 )
             else:
-                outputs = self.context_encoding_model(
-                    input_ids,
-                    attention_mask,
-                    position_ids,
-                    seq_ids,
-                    sampling_params,
-                    prev_hidden,
-                    adapter_ids,
-                    *llava_args,
-                )
+                with time_module("context_encoding_model_forward", metadata={"is_prefill": True}):
+                    outputs = self.context_encoding_model(
+                        input_ids,
+                        attention_mask,
+                        position_ids,
+                        seq_ids,
+                        sampling_params,
+                        prev_hidden,
+                        adapter_ids,
+                        *llava_args,
+                    )
 
             self.kv_cache_populated = True
             is_run_on_neuron = self.context_encoding_model.is_neuron()
@@ -3442,16 +3489,17 @@ class NeuronBaseForCausalLM(NeuronApplicationBase):
             )
             is_run_on_neuron = self.medusa_speculation_model.is_neuron()
         else:
-            outputs = self.token_generation_model(
-                input_ids,
-                attention_mask,
-                position_ids,
-                seq_ids,
-                sampling_params,
-                prev_hidden,
-                adapter_ids,
-                *llava_args,
-            )
+            with time_module("token_generation_model_forward", metadata={"is_token_generation": True}):
+                outputs = self.token_generation_model(
+                    input_ids,
+                    attention_mask,
+                    position_ids,
+                    seq_ids,
+                    sampling_params,
+                    prev_hidden,
+                    adapter_ids,
+                    *llava_args,
+                )
             is_run_on_neuron = self.token_generation_model.is_neuron()
 
         return outputs, is_run_on_neuron

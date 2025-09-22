@@ -9,6 +9,8 @@ import torch
 from torch import Tensor, nn
 from torch.distributed import ProcessGroup
 
+from neuronx_distributed_inference.utils.profiling import time_module
+
 from neuronx_distributed_inference.modules.custom_calls import CustomRMSNorm
 from neuronx_distributed_inference.modules.kvcache.kv_cache_manager import KVCacheManager
 
@@ -1795,6 +1797,7 @@ class NeuronAttentionBase(nn.Module):
         **kwargs,
     ) -> Tuple[Tensor, Optional[Tuple[Tensor, Tensor]]]:
         """Implements each layer's forward pass for the attention block."""
+        layer_idx = kwargs.get('idx', None)
         original_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(self.torch_dtype)
         seq_ids = kwargs.get("seq_ids")
@@ -1897,41 +1900,43 @@ class NeuronAttentionBase(nn.Module):
 
         tkg_attn_kernel_fused_rope = is_token_gen and self.attn_tkg_builtin_kernel_enabled
 
-        Q, K, V, cos_cache, sin_cache, residual = self.prep_qkv_tensors(
-            rotary_position_ids,
-            hidden_states,
-            past_key_value,
-            adapter_ids=adapter_ids,
-            cos_cache=cos_cache,
-            sin_cache=sin_cache,
-            rmsnorm=rmsnorm,
-            skip_rope=tkg_attn_kernel_fused_rope,
-            residual=residual,
-            use_polar_compatible_rope=use_polar_compatible_rope,
-        )
+        with time_module("qkv_computation", layer_idx=layer_idx):
+            Q, K, V, cos_cache, sin_cache, residual = self.prep_qkv_tensors(
+                rotary_position_ids,
+                hidden_states,
+                past_key_value,
+                adapter_ids=adapter_ids,
+                cos_cache=cos_cache,
+                sin_cache=sin_cache,
+                rmsnorm=rmsnorm,
+                skip_rope=tkg_attn_kernel_fused_rope,
+                residual=residual,
+                use_polar_compatible_rope=use_polar_compatible_rope,
+            )
 
-        if is_token_gen:
-            if tkg_attn_kernel_fused_rope:
-                # also returns K cache
-                attn_output, K = self.attention_tokengen_kernel_builtin(
-                    Q,
-                    K,
-                    V,
-                    position_ids,
-                    past_key_value,
-                    attention_mask,
-                    active_mask,
-                    rotary_position_ids,
-                )
+        with time_module("attention_computation", layer_idx=layer_idx):
+            if is_token_gen:
+                if tkg_attn_kernel_fused_rope:
+                    # also returns K cache
+                    attn_output, K = self.attention_tokengen_kernel_builtin(
+                        Q,
+                        K,
+                        V,
+                        position_ids,
+                        past_key_value,
+                        attention_mask,
+                        active_mask,
+                        rotary_position_ids,
+                    )
+                else:
+                    attn_output = self.attention_tokengen(
+                        Q, K, V, attention_mask, position_ids, past_key_value, active_mask, **kwargs
+                    )
+
+                # transpose BHSD -> BSHD
+                attn_output = attn_output.transpose(1, 2).contiguous()
             else:
-                attn_output = self.attention_tokengen(
-                    Q, K, V, attention_mask, position_ids, past_key_value, active_mask, **kwargs
-                )
-
-            # transpose BHSD -> BSHD
-            attn_output = attn_output.transpose(1, 2).contiguous()
-        else:
-            attn_output, K, V = self.attention_context_encode(Q, K, V, q_len, bsz, attention_mask, past_key_value, active_mask)
+                attn_output, K, V = self.attention_context_encode(Q, K, V, q_len, bsz, attention_mask, past_key_value, active_mask)
 
         # merge multi head hidden
         attn_output = attn_output.reshape(bsz, q_len, self.num_heads * self.head_dim)
